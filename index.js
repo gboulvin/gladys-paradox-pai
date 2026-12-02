@@ -1,8 +1,8 @@
 // -----------------------------------------------------------------------------
 // Entry point of the Gladys external integration.
 //
-// Role of this file: wire the SDK to the device catalog (src/devices/). It holds
-// NO hardware logic: all the control "work" lives in the device modules. This
+// Role of this file: wire the SDK to the panel (src/panel.js), which follows PAI's
+// MQTT broker. It holds no alarm logic of its own. This
 // file only:
 //   1. instantiates the SDK (connection, auth, reconnection: handled for you);
 //   2. registers the event handlers BEFORE connect();
@@ -17,14 +17,8 @@
 
 import { GladysIntegration, logger } from '@gladysassistant/integration-sdk';
 import { normalizeConfig } from './src/config.js';
-import {
-  DEVICE_BLUEPRINTS,
-  buildDiscoveredDevices,
-  buildTransportEntries,
-  createPoller,
-  findBlueprintByDevice,
-  identifyDevice,
-} from './src/devices/index.js';
+import { buildDiscoveredDevices, resolveDevice } from './src/devices/index.js';
+import { Panel } from './src/panel.js';
 import { SCENE_ACTIONS } from './src/scenes.js';
 import { WIDGETS, refreshWidgets } from './src/widgets.js';
 
@@ -33,88 +27,65 @@ const gladys = new GladysIntegration();
 // Current configuration (hot-reloaded via onConfigUpdated).
 let config = normalizeConfig();
 
-// Cleanup functions for the "push" subscriptions (e.g. the motion sensor).
-let pushCleanups = [];
+// The link with PAI's MQTT broker; every change nudges the dashboard widget.
+const panel = new Panel(gladys, { onChange: () => refreshWidgets(gladys) });
 
-// --- Discovery: Gladys asks for the list of devices --------------------------
+// --- Discovery: partitions, zones and outputs PAI published -------------------
 gladys.onScanRequest(async () => {
   logger.info('onScanRequest -> publishing discovered devices');
-  await gladys.publishDiscoveredDevices(buildDiscoveredDevices(gladys, config));
+  await panel.scan();
+  await gladys.publishDiscoveredDevices(buildDiscoveredDevices(gladys, panel.model));
 });
 
-// --- Command: the user acts on a controllable feature ------------------------
+// --- Command: the user arms/disarms a partition or switches an output ---------
 gladys.onSetValue(async (device, feature, value) => {
   logger.info(`onSetValue <- ${feature.external_id} = ${value}`);
-  const blueprint = findBlueprintByDevice(gladys, device);
-  if (!blueprint || typeof blueprint.onSetValue !== 'function') {
-    // Throw: the SDK sends a success:false acknowledgement to Gladys.
+  if (!resolveDevice(gladys, device.external_id)) {
     throw new Error(`No command handler for ${device.external_id}`);
   }
-  await blueprint.onSetValue(gladys, { device, feature, value, config });
-});
-
-// --- Camera: Gladys needs a FRESH image of a camera device -------------------
-// Triggered by the dashboard live view or a chat intent. The resolved
-// `image/jpg;base64,...` string (≤ 150 KB) is acked back to Gladys; the ack is
-// awaited under 15 s (not the usual 5 s), so a real capture fits.
-gladys.onGetImage(async (device) => {
-  logger.info(`onGetImage <- ${device.external_id}`);
-  const blueprint = findBlueprintByDevice(gladys, device);
-  if (!blueprint || typeof blueprint.onGetImage !== 'function') {
-    throw new Error(`No camera handler for ${device.external_id}`);
-  }
-  return blueprint.onGetImage(gladys, { device, config });
-});
-
-// --- Polling: Gladys asks to refresh a device --------------------------------
-// Gladys polls the devices published with a `poll_frequency` once a minute;
-// the poller reads them at the interval the user chose in the config.
-const pollDevice = createPoller();
-gladys.onPoll(async (device) => {
-  if (!(await pollDevice(gladys, device, config))) {
-    logger.debug(`onPoll skipped (not due) for ${device.external_id}`);
-  }
+  // Throwing makes the SDK acknowledge a failure to Gladys. The new state is
+  // not published here: PAI confirms it on its state topics.
+  panel.setValue(device.external_id, value);
 });
 
 // --- Manifest actions: buttons in the Configuration screen -------------------
-// Each action declared in the `actions` field of the manifest is registered
-// per key; the message resolved by the handler is displayed under the button
-// (the ack is awaited under the action's `timeout_seconds`, not the usual 5 s).
-for (const blueprint of DEVICE_BLUEPRINTS) {
-  for (const [actionKey, handler] of Object.entries(blueprint.actions ?? {})) {
-    gladys.onAction(actionKey, (fields) => handler(gladys, { fields, config }));
+gladys.onAction('test_connection', async () => {
+  if (!config.mqtt_host) {
+    return {
+      en: 'Fill in the broker address first.',
+      fr: "Renseignez d'abord l'adresse du broker.",
+      de: 'Geben Sie zuerst die Broker-Adresse ein.',
+      es: 'Indique primero la dirección del broker.',
+    };
   }
-}
-
-// The `identify` action targets ONE device chosen by the user, so it is not
-// owned by a single blueprint. Its manifest field declares
-// `"source": "devices"` (SDK v0.7+): instead of static `options`, the
-// Configuration screen fills the select with the integration's own created
-// devices, and the handler receives the chosen external_id as a field value.
-gladys.onAction('identify', (fields) => {
-  logger.info(`Action identify <- ${fields.device}`);
-  return identifyDevice(gladys, fields.device, config);
+  await panel.scan();
+  const count = panel.model.partitions.size + panel.model.zones.size;
+  return panel.connected
+    ? {
+        en: `Connected to the broker: ${count} partition(s) and zone(s) found.`,
+        fr: `Connecté au broker : ${count} partition(s) et zone(s) trouvée(s).`,
+        de: `Mit dem Broker verbunden: ${count} Partition(en) und Zone(n) gefunden.`,
+        es: `Conectado al broker: ${count} partición(es) y zona(s) encontrada(s).`,
+      }
+    : {
+        en: 'Cannot reach the MQTT broker: check the address, port and credentials.',
+        fr: "Broker MQTT injoignable : vérifiez l'adresse, le port et les identifiants.",
+        de: 'MQTT-Broker nicht erreichbar: Adresse, Port und Zugangsdaten prüfen.',
+        es: 'No se puede acceder al broker MQTT: compruebe dirección, puerto y credenciales.',
+      };
 });
 
-// --- Scene actions: operations a scene author placed in a scene -------------
-// Each action declared in the `scene_actions` field of the manifest is
-// registered per key (SDK v0.14+, Gladys 5.1+). The handler receives the
-// RESOLVED fields and returns the declared outputs (see src/scenes.js). Scene
-// TRIGGERS need no handler: the devices fire them with publishSceneEvent (see
-// src/devices/motionSensor.js).
+// --- Scene actions (see src/scenes.js) ---------------------------------------
 for (const [actionKey, handler] of Object.entries(SCENE_ACTIONS)) {
-  gladys.onSceneAction(actionKey, (fields) => handler(gladys, { fields, config }));
+  gladys.onSceneAction(actionKey, (fields) => handler(gladys, { fields, panel, config }));
 }
 
-// --- Dashboard widgets -------------------------------------------------------
-// Each widget declared in the `widgets` field of the manifest is registered
-// per key (SDK v0.14+, Gladys 5.1+): Gladys pulls its content (ack awaited
-// under 15 s) and relays the taps on its `button` actions (see src/widgets.js).
+// --- Dashboard widgets (see src/widgets.js) ----------------------------------
 for (const [widgetKey, widget] of Object.entries(WIDGETS)) {
-  gladys.onWidgetGet(widgetKey, (request) => widget.get(gladys, { ...request, config }));
+  gladys.onWidgetGet(widgetKey, (request) => widget.get(gladys, { ...request, panel, config }));
   if (typeof widget.action === 'function') {
     gladys.onWidgetAction(widgetKey, (actionKey, params, { settings }) =>
-      widget.action(gladys, { actionKey, params, settings, config }),
+      widget.action(gladys, { actionKey, params, settings, panel, config }),
     );
   }
 }
@@ -123,96 +94,49 @@ for (const [widgetKey, widget] of Object.entries(WIDGETS)) {
 gladys.onConfigUpdated(async (newConfig) => {
   logger.info('onConfigUpdated -> new configuration received');
   config = normalizeConfig(newConfig);
-  // Re-publish the devices: some properties (the temperature unit) depend on it.
-  // publishDiscoveredDevices is idempotent (upsert by external_id).
-  await gladys.publishDiscoveredDevices(buildDiscoveredDevices(gladys, config));
-  // The reserved GLADYS_PREFER_LOCAL key arrives here like any other key:
-  // re-route the dual-channel devices, then reflect the ACTUAL outcome.
-  await publishDeviceTransports();
-  // The dashboard widget shows config-derived values (plug connection,
-  // observed location): nudge it instead of waiting for its content TTL.
-  refreshWidgets(gladys);
+  panel.configure(config);
+  await gladys.setConnectionStatus(Boolean(config.mqtt_host), notConfigured(config));
 });
 
+function notConfigured(cfg) {
+  return cfg.mqtt_host
+    ? undefined
+    : {
+        en: 'Configure the address of the PAI MQTT broker.',
+        fr: "Configurez l'adresse du broker MQTT de PAI.",
+        de: 'Konfigurieren Sie die Adresse des PAI-MQTT-Brokers.',
+        es: 'Configure la dirección del broker MQTT de PAI.',
+      };
+}
+
 // --- Connection lifecycle ----------------------------------------------------
-// The SDK itself logs the WebSocket lifecycle (connections, disconnections,
-// reconnection attempts) under the `gladys-sdk` name: no need to log it again
-// here, these handlers only run the integration's own (re)initialization.
 gladys.on('connected', async () => {
   try {
-    // 1) Fetch the config filled in by the user.
     config = normalizeConfig(await gladys.getConfig());
-
-    // 2) (Re)publish all devices as soon as we are connected.
-    await gladys.publishDiscoveredDevices(buildDiscoveredDevices(gladys, config));
-
-    // 3) Publish the per-device transport badge (cloud/local, dual-channel
-    // devices only). Lightweight channel: on a live switch, call it again
-    // without re-publishing the devices.
-    await publishDeviceTransports();
-    // The widget's computed rows (plug connection, observed location) follow
-    // the config and the transports just re-published, and the nudges sent
-    // while the socket was down were dropped: re-sync open dashboards too.
+    panel.configure(config);
+    await gladys.setConnectionStatus(Boolean(config.mqtt_host), notConfigured(config));
     refreshWidgets(gladys);
-
-    // 4) Start the real-time subscriptions ("push" sensors, camera snapshots).
-    stopPushSubscriptions();
-    pushCleanups = DEVICE_BLUEPRINTS.filter((bp) => typeof bp.startPush === 'function').map((bp) =>
-      bp.startPush(gladys, config),
-    );
-
-    // 5) Report the application-level status, shown in the Configuration
-    // screen. Distinct from the container state machine: an integration can
-    // be RUNNING and still disconnected from its third-party service.
-    await gladys.setConnectionStatus(true);
   } catch (err) {
     logger.error('Post-connection initialization failed', err);
     await gladys
       .setConnectionStatus(false, {
         en: 'Initialization failed, check the integration logs.',
         fr: "L'initialisation a échoué, consultez les logs de l'intégration.",
+        de: 'Initialisierung fehlgeschlagen, siehe Logs der Integration.',
+        es: 'La inicialización falló, consulte los registros de la integración.',
       })
       .catch(() => {});
   }
 });
 
-gladys.on('disconnected', () => {
-  stopPushSubscriptions();
-});
-
-// Publish the effective transport of every dual-channel device
-// ('local' | 'cloud' | 'unreachable'), rendered as a badge in the Gladys UI.
-// An entry can also flag a degraded state (`{ degraded: true, message }`,
-// SDK v0.7+): the badge keeps its transport color plus an orange dot, and the
-// tooltip shows the reason — see src/devices/plug.js.
-async function publishDeviceTransports() {
-  const entries = buildTransportEntries(gladys, config);
-  if (entries.length > 0) {
-    await gladys.publishTransports(entries);
-  }
-}
-
-function stopPushSubscriptions() {
-  for (const cleanup of pushCleanups) {
-    try {
-      cleanup?.();
-    } catch (err) {
-      logger.error('Push subscription cleanup failed', err);
-    }
-  }
-  pushCleanups = [];
-}
-
 // --- Graceful shutdown -------------------------------------------------------
-// The SDK stops the push subscriptions, disconnects cleanly and exits with
-// code 0 when the supervisor stops the container (SIGTERM/SIGINT).
 gladys.handleShutdown((signal) => {
   logger.info(`Received ${signal} -> graceful shutdown`);
-  stopPushSubscriptions();
+  panel.stop();
 });
 
 // --- Startup -----------------------------------------------------------------
-logger.info('Starting the template integration...');
+logger.info('Starting the Paradox (PAI) integration...');
 gladys.connect().catch((err) => {
   logger.error('Initial connection failed', err);
   process.exit(1);

@@ -1,30 +1,22 @@
 // -----------------------------------------------------------------------------
-// Integration configuration.
-//
-// The configuration is filled in by the user in Gladys, from the `config_schema`
-// declared in `gladys-assistant-integration.json`. The SDK fetches it for you
-// (`gladys.getConfig()`) and notifies you of every change through
-// `gladys.onConfigUpdated()`.
-//
-// This module only provides defaults and normalizes the received object, so the
-// rest of the code never has to deal with `undefined`.
+// Integration configuration, filled in by the user from the manifest
+// `config_schema`. This module provides the defaults (they MUST mirror the
+// `default` values of the manifest) and normalizes what the SDK returns, so the
+// rest of the code never deals with `undefined` or numeric strings.
 // -----------------------------------------------------------------------------
 
-// Defaults: they MUST stay consistent with the `default` values declared in the
-// `config_schema` of the manifest.
+// What the "armed" switch of a partition does when switched on.
+export const ARM_MODES = ['arm', 'arm_stay', 'arm_sleep'];
+
 export const DEFAULT_CONFIG = {
-  latitude: 48.8566, // Paris
-  longitude: 2.3522,
-  unit: 'celsius', // 'celsius' | 'fahrenheit'
-  // Seconds between two reads of the polled sensors. Gladys polls at most once
-  // a minute: slower intervals are applied by skipping polls (see
-  // createPoller in src/devices/index.js).
-  poll_frequency: 300,
-  // Reserved key (NOT in config_schema): because the manifest declares both
-  // 'local' and 'cloud' in its `transports` field, Gladys shows a standard
-  // "Prefer the local connection" toggle and sends the user's choice here.
-  // Read-only for the integration; defaults to true.
-  GLADYS_PREFER_LOCAL: true,
+  mqtt_host: '',
+  mqtt_port: 1883,
+  mqtt_username: '',
+  mqtt_password: '',
+  // Root topic of PAI (`MQTT_BASE_TOPIC` in its configuration).
+  mqtt_root: 'paradox',
+  // PAI command sent by the "armed" switch: full, stay or sleep arming.
+  arm_mode: 'arm',
 };
 
 /**
@@ -32,14 +24,16 @@ export const DEFAULT_CONFIG = {
  * @param {Record<string, unknown>} raw config returned by the SDK
  */
 export function normalizeConfig(raw = {}) {
+  const port = Number(raw.mqtt_port ?? DEFAULT_CONFIG.mqtt_port);
   return {
     ...DEFAULT_CONFIG,
     ...raw,
-    // Force the types: config may arrive as strings from a form.
-    latitude: Number(raw.latitude ?? DEFAULT_CONFIG.latitude),
-    longitude: Number(raw.longitude ?? DEFAULT_CONFIG.longitude),
-    poll_frequency: Number(raw.poll_frequency ?? DEFAULT_CONFIG.poll_frequency),
-    // The preference is a boolean; anything but an explicit false means true.
-    GLADYS_PREFER_LOCAL: raw.GLADYS_PREFER_LOCAL !== false,
+    mqtt_host: String(raw.mqtt_host ?? '').trim(),
+    mqtt_port: Number.isInteger(port) && port > 0 && port < 65536 ? port : 1883,
+    mqtt_username: String(raw.mqtt_username ?? ''),
+    mqtt_password: String(raw.mqtt_password ?? ''),
+    // No leading/trailing slash: topics are built as `${root}/states/...`.
+    mqtt_root: String(raw.mqtt_root ?? '').replace(/^\/+|\/+$/g, '') || DEFAULT_CONFIG.mqtt_root,
+    arm_mode: ARM_MODES.includes(raw.arm_mode) ? raw.arm_mode : DEFAULT_CONFIG.arm_mode,
   };
 }

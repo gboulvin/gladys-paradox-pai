@@ -1,153 +1,123 @@
 // -----------------------------------------------------------------------------
-// Device registry.
-//
-// Add or remove device types here. Each device lives in its own file and
-// exposes the same shape:
-//   - key                        : short identifier (used in logs)
-//   - deviceExternalId(gladys)   : the device external_id (for dispatch)
-//   - buildDevice(gladys, config): the discovery payload sent to Gladys. Every
-//     feature carries `name`, `min`, `max`, `read_only` and `has_feedback`,
-//     even a text or image one (min: 0, max: 0): see switchDevice.js
-//   - onPoll(gladys, config)      (optional): periodic read, for a device
-//     published with a `poll_frequency` (see createPoller below)
-//   - onSetValue(gladys, {...})   (optional): run a user command
-//   - onGetImage(gladys, {...})   (optional): fresh camera capture, resolved
-//     as an `image/jpg;base64,...` string (cameras only)
-//   - startPush(gladys, config)   (optional): subscribe to a real-time stream
-//   - transport(gladys, config)   (optional): effective transport of the
-//     device, shown as a badge in Gladys. Either a plain string ('local' |
-//     'cloud' | 'unreachable') or an object `{ transport, degraded, message }`
-//     to also flag the "works, but not nominal" state (orange dot + tooltip)
-//   - identify(gladys, {...})     (optional): make the physical device signal
-//     itself (blink...), used by the `identify` manifest action
-//   - actions                     (optional): manifest action handlers, keyed
-//     by the action `key` declared in gladys-assistant-integration.json
-//   - sceneTriggers               (optional): keys of the manifest
-//     `scene_triggers` the device fires with `gladys.publishSceneEvent`
+// Gladys devices built from the elements PAI publishes:
+//   - partition : "armed" switch (arm / disarm) + "state" text;
+//   - zone      : open or motion sensor + tamper sensor;
+//   - output    : on/off switch of a PGM output.
+// External ids are built from the NAME PAI gives the element: renaming an
+// element in PAI creates a new device in Gladys, as the documentation says.
 // -----------------------------------------------------------------------------
 
-import { DEVICE_POLL_FREQUENCIES } from '@gladysassistant/integration-sdk';
-import { weatherStation } from './weatherStation.js';
-import { switchDevice } from './switchDevice.js';
-import { light } from './light.js';
-import { plug } from './plug.js';
-import { motionSensor } from './motionSensor.js';
-import { camera } from './camera.js';
+import { DEVICE_FEATURE_CATEGORIES, DEVICE_FEATURE_TYPES } from '@gladysassistant/integration-sdk';
+import { isArmedState } from '../paradox.js';
 
-export const DEVICE_BLUEPRINTS = [weatherStation, switchDevice, light, plug, motionSensor, camera];
+export const DEVICE_TYPES = { partitions: 'partition', zones: 'zone', outputs: 'output' };
 
-// Every scene trigger key the devices fire: each one must be declared in the
-// manifest `scene_triggers` field, or the core answers 404 (see the tests).
-export const SCENE_TRIGGER_KEYS = DEVICE_BLUEPRINTS.flatMap((bp) => bp.sceneTriggers ?? []);
+export const FEATURES = {
+  ARMED: 'armed',
+  STATE: 'state',
+  OPEN: 'open',
+  TAMPER: 'tamper',
+  ON: 'on',
+};
 
-/**
- * Build the discovery payload for Gladys (all devices).
- */
-export function buildDiscoveredDevices(gladys, config) {
-  return DEVICE_BLUEPRINTS.map((bp) => bp.buildDevice(gladys, config));
-}
+// A zone whose name says so is a motion detector, otherwise an opening sensor.
+const MOTION_NAME = /motion|mouvement|pir|radar|presence|présence|bewegung|movimiento/i;
+export const isMotionZone = (name) => MOTION_NAME.test(name.replace(/_/g, ' '));
 
-/**
- * Find the blueprint that owns a given device, from its external_id
- * (used to route onPoll / onSetValue / onGetImage to the right device).
- */
-export function findBlueprintByDevice(gladys, device) {
-  return DEVICE_BLUEPRINTS.find((bp) => bp.deviceExternalId(gladys) === device.external_id);
-}
+const switchFeature = (ids, key, name) => ({
+  name,
+  external_id: ids.feature(key),
+  category: DEVICE_FEATURE_CATEGORIES.SWITCH,
+  type: DEVICE_FEATURE_TYPES.SWITCH.BINARY,
+  min: 0,
+  max: 1,
+  read_only: false,
+  has_feedback: true,
+  keep_history: true,
+});
 
-// Gladys' poll ticks drift by a few milliseconds: a read due within the next
-// half-minute runs now, so a 300 s interval does not slip to 360 s.
-const POLL_TOLERANCE_MS = DEVICE_POLL_FREQUENCIES.EVERY_MINUTES / 2;
+const sensorFeature = (ids, key, name, category) => ({
+  name,
+  external_id: ids.feature(key),
+  category,
+  type: DEVICE_FEATURE_TYPES.SENSOR.BINARY,
+  min: 0,
+  max: 1,
+  read_only: true,
+  has_feedback: false,
+  keep_history: true,
+});
 
-/**
- * Create the `onPoll` dispatcher: route the poll to the owner blueprint, at
- * the refresh interval the user chose (`poll_frequency` config, in seconds).
- *
- * Gladys polls a device at a fixed pace, read once when the device is
- * created and at most once a minute (DEVICE_POLL_FREQUENCIES). The polled
- * devices declare that minute, and the slower interval of the config is
- * applied here by skipping the polls in between: the user can change it at
- * any time, without re-creating the devices.
- *
- * Resolves `true` when the device was read, `false` when the poll was
- * skipped. A read that throws is retried at the next poll.
- */
-export function createPoller() {
-  const lastReads = new Map();
-  return async function pollDevice(gladys, device, config) {
-    const blueprint = findBlueprintByDevice(gladys, device);
-    if (!blueprint || typeof blueprint.onPoll !== 'function') {
-      return false;
-    }
-    const now = Date.now();
-    const lastRead = lastReads.get(device.external_id);
-    if (
-      lastRead !== undefined &&
-      now - lastRead < config.poll_frequency * 1000 - POLL_TOLERANCE_MS
-    ) {
-      return false;
-    }
-    await blueprint.onPoll(gladys, config);
-    lastReads.set(device.external_id, now);
-    return true;
-  };
-}
+const label = (name) => name.replace(/_/g, ' ');
 
-/**
- * Build the `publishTransports` payload: one entry per blueprint that reports
- * its effective transport (dual-channel devices). Devices with a single,
- * obvious channel simply do not implement `transport()`.
- *
- * A blueprint returns either a plain transport string, or an object
- * `{ transport, degraded, message }` when it needs to flag a degraded state
- * (SDK v0.7+): "it works, but not in the nominal mode" — e.g. local preferred
- * but refused, falling back to cloud. Entries WITHOUT `degraded` clear a
- * previously published degraded state, so nominal blueprints have nothing
- * special to do.
- */
-export function buildTransportEntries(gladys, config) {
-  return DEVICE_BLUEPRINTS.filter((bp) => typeof bp.transport === 'function').map((bp) => {
-    const reported = bp.transport(gladys, config);
-    const entry = typeof reported === 'string' ? { transport: reported } : reported;
-    return { external_id: bp.deviceExternalId(gladys), ...entry };
-  });
-}
-
-/**
- * Make a device signal itself (blink...) so the user can spot it among
- * identical hardware. Resolves `false` when the device has no way to.
- *
- * Written once, reached from three surfaces: the `identify` manifest action
- * (Configuration screen), the `identify_device` scene action (src/scenes.js)
- * and the button of the `demo_status` dashboard widget (src/widgets.js).
- */
-export async function signalDevice(gladys, externalId, config) {
-  const blueprint = findBlueprintByDevice(gladys, { external_id: externalId });
-  if (!blueprint || typeof blueprint.identify !== 'function') {
-    return false;
+export function buildDevice(gladys, kind, name) {
+  const ids = gladys.externalIds(DEVICE_TYPES[kind], name);
+  let features;
+  if (kind === 'partitions') {
+    features = [
+      switchFeature(ids, FEATURES.ARMED, 'Armed'),
+      {
+        name: 'State',
+        external_id: ids.feature(FEATURES.STATE),
+        category: DEVICE_FEATURE_CATEGORIES.TEXT,
+        type: DEVICE_FEATURE_TYPES.TEXT.TEXT,
+        min: 0,
+        max: 0,
+        read_only: true,
+        has_feedback: false,
+        keep_history: true,
+      },
+    ];
+  } else if (kind === 'zones') {
+    const motion = isMotionZone(name);
+    features = [
+      sensorFeature(
+        ids,
+        FEATURES.OPEN,
+        motion ? 'Motion' : 'Open',
+        motion ? DEVICE_FEATURE_CATEGORIES.MOTION_SENSOR : DEVICE_FEATURE_CATEGORIES.OPENING_SENSOR,
+      ),
+      sensorFeature(ids, FEATURES.TAMPER, 'Tamper', DEVICE_FEATURE_CATEGORIES.TAMPER),
+    ];
+  } else {
+    features = [switchFeature(ids, FEATURES.ON, 'On/Off')];
   }
-  await blueprint.identify(gladys, { config });
-  return true;
+  return { name: `Paradox ${label(name)}`, external_id: ids.device, features };
+}
+
+/** Discovery payload: one device per element PAI published. */
+export function buildDiscoveredDevices(gladys, model) {
+  return Object.keys(DEVICE_TYPES).flatMap((kind) =>
+    [...model[kind].keys()].map((name) => buildDevice(gladys, kind, name)),
+  );
+}
+
+/** Which element a Gladys device stands for: `{ kind, name }`, or null. */
+export function resolveDevice(gladys, externalId) {
+  for (const [kind, type] of Object.entries(DEVICE_TYPES)) {
+    const prefix = gladys.externalIds(type, '').device;
+    if (externalId.startsWith(prefix) && externalId.length > prefix.length) {
+      return { kind, name: externalId.slice(prefix.length) };
+    }
+  }
+  return null;
 }
 
 /**
- * Handler of the `identify` manifest action: make the chosen device signal
- * itself, and say so under the button.
- *
- * `externalId` comes from the action's dynamic select (`"source": "devices"`
- * in the manifest): the Configuration screen populates the options with the
- * integration's OWN created devices (label = device name, value =
- * external_id), so the user never copies an identifier by hand.
+ * Gladys states to publish for a change reported by PAI:
+ * `[{ featureId, value }]`, `value` being what `publishState` takes.
  */
-export async function identifyDevice(gladys, externalId, config) {
-  if (!(await signalDevice(gladys, externalId, config))) {
-    return {
-      en: 'This device has no way to signal itself.',
-      fr: 'Cet appareil ne peut pas se signaler.',
-    };
+export function stateUpdates(gladys, { kind, name, prop, value }) {
+  const ids = gladys.externalIds(DEVICE_TYPES[kind], name);
+  if (kind === 'partitions') {
+    return [
+      { featureId: ids.feature(FEATURES.ARMED), value: isArmedState(value) ? 1 : 0 },
+      { featureId: ids.feature(FEATURES.STATE), value: { text: value } },
+    ];
   }
-  return {
-    en: 'Look around: the device is signalling itself.',
-    fr: "Regardez autour de vous : l'appareil se signale.",
-  };
+  if (kind === 'zones') {
+    const key = prop === 'tamper' ? FEATURES.TAMPER : FEATURES.OPEN;
+    return [{ featureId: ids.feature(key), value: value ? 1 : 0 }];
+  }
+  return [{ featureId: ids.feature(FEATURES.ON), value: value ? 1 : 0 }];
 }

@@ -1,6 +1,6 @@
 {
   "name": "gladys-paradox-pai",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Gladys Assistant integration for Paradox EVO / MG / SP alarm panels through PAI.",
   "type": "module",

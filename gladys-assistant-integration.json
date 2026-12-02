@@ -1,16 +1,18 @@
 {
   "manifest_version": 1,
   "type": "device",
-  "name": "Demo Devices Template",
+  "name": "Paradox (PAI)",
   "description": {
-    "en": "Starter template showing sensors, a switch, a dimmable light and a smart plug.",
-    "fr": "Template de démarrage : capteurs, interrupteur, lampe variable et prise connectée."
+    "en": "Centrales Paradox EVO / MG / SP via PAI ou IP150",
+    "fr": "Intégration Paradox (PAI) pour Gladys Assistant.",
+    "de": "Paradox (PAI)-Integration für Gladys Assistant.",
+    "es": "Integración de Paradox (PAI) para Gladys Assistant."
   },
   "version": "1.0.0",
-  "docker_image": "ghcr.io/gladysassistant/integration-template-js:1.0.0",
+  "docker_image": "ghcr.io/gboulvin/gladys-paradox-pai:1.0.0",
   "gladys_version": ">=5.1.0",
-  "cover_image": "https://raw.githubusercontent.com/GladysAssistant/integration-template-js/master/cover.png",
-  "categories": ["lighting", "security", "environment"],
+  "cover_image": "https://raw.githubusercontent.com/gboulvin/gladys-paradox-pai/main/cover.png",
+  "categories": ["security"],
   "transports": ["local", "cloud"],
   "config_schema": [
     {
